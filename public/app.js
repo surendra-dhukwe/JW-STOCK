@@ -506,7 +506,7 @@ function txTable(rows, adminActions = false, allowDelete = false) {
                         <button
                           type="button"
                           class="action bad"
-                          onclick="deleteTransaction('${t._id}')">
+                          onclick="deleteTransaction('${t._id}', '${t.batchId || ""}')">
                           Delete Entry
                         </button>
                       `
@@ -605,8 +605,20 @@ const exportColumns = [
   { key: "image", label: "IMAGE", width: 16 },
   { key: "code", label: "CODE", width: 18 },
   { key: "name", label: "NAME", width: 28 },
-  { key: "received", label: "RECEIVED", width: 15 },
-  { key: "dispatched", label: "DISPATCHED", width: 15 },
+
+  // RECEIVE TOTALS
+  { key: "receiveQnt", label: "RECEIVE BAGS", width: 15 },
+  { key: "receiveBags", label: "RECEIVE QNT", width: 15 },
+  { key: "receiveKg", label: "RECEIVE TOTAL KG", width: 18 },
+  { key: "receiveTotalQnt", label: "RECEIVE TOTAL QNT", width: 20 },
+
+  // DISPATCH TOTALS
+  { key: "dispatchQnt", label: "DISPATCH BAGS", width: 16 },
+  { key: "dispatchBags", label: "DISPATCH QNT", width: 16 },
+  { key: "dispatchKg", label: "DISPATCH TOTAL KG", width: 19 },
+  { key: "dispatchTotalQnt", label: "DISPATCH TOTAL QNT", width: 21 },
+
+  // CURRENT STOCK
   { key: "stock", label: "FINAL STOCK", width: 16 },
   { key: "unit", label: "UNIT", width: 12 },
   { key: "category", label: "CATEGORY", width: 18 },
@@ -881,61 +893,146 @@ function showExcelOptions() {
 
 async function exportStockExcel() {
   try {
-    if (!window.XLSX) {
-      throw new Error("Excel library is not loaded in HTML.");
-    }
-
-    const selected = [
+    const selectedKeys = [
       ...document.querySelectorAll(".excel-column:checked")
-    ].map(x => x.value);
+    ].map(el => el.value);
 
-    if (!selected.length) {
-      throw new Error("Select at least one column.");
+    if (!selectedKeys.length) {
+      return toast("Please select at least one column", "error");
     }
 
-    const items = await api("/items");
+    const [itemsResponse, transactionsResponse] = await Promise.all([
+      api("/items"),
+      api("/transactions")
+    ]);
 
-    const columns = exportColumns.filter(c =>
-      selected.includes(c.key)
-    );
+    console.log("ITEMS RESPONSE:", itemsResponse);
+console.log("TRANSACTIONS RESPONSE:", transactionsResponse);
+console.log("TRANSACTIONS TYPE:", Array.isArray(transactionsResponse));
 
-    const rows = items.map(item => {
-      const row = {};
+    const items = Array.isArray(itemsResponse)
+      ? itemsResponse
+      : itemsResponse.items || [];
 
-      columns.forEach(c => {
-        if (c.key === "addedBy") {
-          row[c.label] = item.createdBy?.name || "";
-        } else {
-          row[c.label] = item[c.key] ?? "";
-        }
-      });
+    const transactions = Array.isArray(transactionsResponse)
+      ? transactionsResponse
+      : transactionsResponse.transactions || [];
+      console.log("TRANSACTION SAMPLE:", transactions[0]);
 
-      return row;
+    const number = value => Number(value) || 0;
+
+    // Item-wise RECEIVE and DISPATCH totals
+    const totalsMap = {};
+
+    transactions.forEach(t => {
+      if (String(t.status).toLowerCase() !== "approved") return;
+
+      const itemId = String(t.item?._id || t.itemId || "");
+      if (!itemId) return;
+
+      if (!totalsMap[itemId]) {
+        totalsMap[itemId] = {
+          receiveQnt: 0,
+          receiveBags: 0,
+          receiveKg: 0,
+          receiveTotalQnt: 0,
+
+          dispatchQnt: 0,
+          dispatchBags: 0,
+          dispatchKg: 0,
+          dispatchTotalQnt: 0
+        };
+      }
+
+      const type = String(t.type || "").toUpperCase();
+      const isReceive = type === "RECEIVE";
+      const isDispatch = type === "DISPATCH";
+
+      if (!isReceive && !isDispatch) return;
+
+      const prefix = isReceive ? "receive" : "dispatch";
+
+      totalsMap[itemId][`${prefix}Qnt`] += number(t.qnt);
+      totalsMap[itemId][`${prefix}Bags`] += number(t.bags);
+      totalsMap[itemId][`${prefix}Kg`] += number(t.totalKg);
+
+      totalsMap[itemId][`${prefix}TotalQnt`] += number(
+        t.totalQuantity ?? t.quantity
+      );
     });
 
-    const ws = XLSX.utils.json_to_sheet(rows);
+    const columnMap = Object.fromEntries(
+      exportColumns.map(col => [col.key, col])
+    );
 
-    ws["!cols"] = columns.map(c => ({
-      wch: c.width
+    const headers = selectedKeys.map(key => columnMap[key].label);
+
+    const rows = items.map(item => {
+      const itemId = String(item._id);
+      const totals = totalsMap[itemId] || {};
+
+      const values = {
+        ...item,
+        ...totals,
+
+        code: item.code || "",
+        name: item.name || "",
+        image: item.image || "",
+        stock: number(item.stock),
+        addedBy: item.createdBy?.name || ""
+      };
+
+      return selectedKeys.map(key => {
+        const value = values[key];
+
+        if (key === "image") return value || "";
+
+        if (
+          key === "receiveQnt" ||
+          key === "receiveBags" ||
+          key === "receiveKg" ||
+          key === "receiveTotalQnt" ||
+          key === "dispatchQnt" ||
+          key === "dispatchBags" ||
+          key === "dispatchKg" ||
+          key === "dispatchTotalQnt"
+        ) {
+          return number(value);
+        }
+
+        return value ?? "";
+      });
+    });
+
+    const worksheet = XLSX.utils.aoa_to_sheet([
+      headers,
+      ...rows
+    ]);
+
+    worksheet["!cols"] = selectedKeys.map(key => ({
+      wch: columnMap[key].width || 15
     }));
 
-    const wb = XLSX.utils.book_new();
+    const workbook = XLSX.utils.book_new();
 
     XLSX.utils.book_append_sheet(
-      wb,
-      ws,
+      workbook,
+      worksheet,
       "Stock Register"
     );
 
+    const date = new Date().toISOString().slice(0, 10);
+
     XLSX.writeFile(
-      wb,
-      `JW-ST-Stock-${new Date().toISOString().slice(0, 10)}.xlsx`
+      workbook,
+      `JW-ST-Stock-${date}.xlsx`
     );
 
-    toast("Excel downloaded.");
+    toast("Excel downloaded successfully", "success");
 
   } catch (error) {
-    toast(error.message);
+    console.error("Excel Export Error:", error);
+    toast(error.message || "Excel export failed", "error");
   }
 }
 
@@ -2482,17 +2579,34 @@ async function reviewTx(id, action, mode = "single") {
 
 // ---------------- DELETE TRANSACTION ----------------
 
-async function deleteTransaction(id) {
-  if (!confirm("Delete this transaction?")) {
+
+// ---------------- DELETE TRANSACTION ----------------
+
+async function deleteTransaction(id, batchId = "") {
+  const isInvoice = Boolean(batchId);
+
+  const message = isInvoice
+    ? "This entry belongs to an invoice. Delete the COMPLETE invoice and all its entries?"
+    : "Delete this transaction?";
+
+  if (!confirm(message)) {
     return;
   }
 
   try {
-    await api(`/transactions/${encodeURIComponent(id)}`, {
+    const endpoint = isInvoice
+      ? `/transactions/batch/${encodeURIComponent(batchId)}`
+      : `/transactions/${encodeURIComponent(id)}`;
+
+    await api(endpoint, {
       method: "DELETE"
     });
 
-    toast("Transaction deleted successfully.");
+    toast(
+      isInvoice
+        ? "Invoice and all its entries deleted successfully."
+        : "Transaction deleted successfully."
+    );
 
     if (currentPage === "transactions") {
       await transactionsPage();
@@ -2506,6 +2620,7 @@ async function deleteTransaction(id) {
     toast(error.message);
   }
 }
+
 
 // ---------------- USER MANAGEMENT ----------------
 
