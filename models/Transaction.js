@@ -98,6 +98,24 @@ const schema = new mongoose.Schema(
       index: true
     },
 
+    // NEW: Entry validation
+    isValidated: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+
+    validatedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null
+    },
+
+    validatedAt: {
+      type: Date,
+      default: null
+    },
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

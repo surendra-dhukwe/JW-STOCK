@@ -1,10 +1,10 @@
-
 const router = require("express").Router();
 const mongoose = require("mongoose");
 const { randomUUID } = require("crypto");
 
 const Transaction = require("../models/Transaction");
 const InvoiceDraft = require("../models/InvoiceDraft");
+const StockSnapshot = require("../models/StockSnapshot");
 const Item = require("../models/Item");
 const { auth, adminOnly } = require("../middleware/auth");
 const upload = require("../middleware/upload");
@@ -12,7 +12,9 @@ const cloudinary = require("../config/cloudinary");
 
 router.use(auth);
 
-// ---------------- COMMON HELPERS ----------------
+// ======================================================
+// COMMON HELPERS
+// ======================================================
 
 function createError(message, status = 400) {
   const error = new Error(message);
@@ -49,7 +51,9 @@ function uploadToCloudinary(buffer) {
   });
 }
 
-// ---------------- INVOICE ENTRY CALCULATION ----------------
+// ======================================================
+// INVOICE ENTRY CALCULATION
+// ======================================================
 
 function normalizeInvoiceEntry(entry) {
   const qnt = Number(entry.qnt ?? entry.quantity);
@@ -134,8 +138,10 @@ function validateEntries(entries) {
   });
 }
 
-// Draft rows may be incomplete. Do not require an Item Master selection
-// until the user submits the invoice.
+// ======================================================
+// INVOICE DRAFT HELPERS
+// ======================================================
+
 function normalizeDraftItems(items) {
   if (!Array.isArray(items)) {
     throw createError("Invalid draft items.");
@@ -199,34 +205,9 @@ function draftPayload(body) {
   };
 }
 
-// ---------------- STOCK CALCULATION ----------------
-
-async function getAvailableStock(itemId, session) {
-  const totals = await Transaction.aggregate([
-    {
-      $match: {
-        item: new mongoose.Types.ObjectId(String(itemId)),
-        status: "approved"
-      }
-    },
-    {
-      $group: {
-        _id: "$type",
-        quantity: { $sum: "$quantity" }
-      }
-    }
-  ]).session(session);
-
-  let received = 0;
-  let dispatched = 0;
-
-  for (const row of totals) {
-    if (row._id === "RECEIVE") received = row.quantity;
-    if (row._id === "DISPATCH") dispatched = row.quantity;
-  }
-
-  return received - dispatched;
-}
+// ======================================================
+// ITEM / STOCK HELPERS
+// ======================================================
 
 async function findExistingItem(entry, session) {
   if (!entry.itemId || !mongoose.isValidObjectId(String(entry.itemId))) {
@@ -269,16 +250,130 @@ async function lockItems(itemIds, session) {
   return sortedIds;
 }
 
-// ---------------- DASHBOARD SUMMARY ----------------
+/*
+  Snapshot calculation rule:
+
+  Latest snapshot = base stock.
+  Approved transactions created OR reviewed after that snapshot
+  are added to the base.
+
+  This also handles entries created before a snapshot but approved
+  after the snapshot, because reviewedAt will be after snapshotAt.
+*/
+
+async function getSnapshotAwareTotals(itemIds, session = null) {
+  const latestSnapshot = await StockSnapshot.findOne()
+    .sort({ snapshotAt: -1 })
+    .session(session);
+
+  const ids = itemIds.map(id => new mongoose.Types.ObjectId(String(id)));
+
+  const result = new Map();
+
+  for (const id of ids) {
+    result.set(String(id), {
+      received: 0,
+      dispatched: 0
+    });
+  }
+
+  if (latestSnapshot) {
+    for (const saved of latestSnapshot.items || []) {
+      const key = String(saved.item);
+
+      if (!result.has(key)) continue;
+
+      result.set(key, {
+        received: Number(saved.received || 0),
+        dispatched: Number(saved.dispatched || 0)
+      });
+    }
+  }
+
+  const match = {
+    status: "approved",
+    item: { $in: ids }
+  };
+
+  if (latestSnapshot) {
+    match.$or = [
+      { createdAt: { $gt: latestSnapshot.snapshotAt } },
+      { reviewedAt: { $gt: latestSnapshot.snapshotAt } }
+    ];
+  }
+
+  let aggregate = Transaction.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: {
+          item: "$item",
+          type: "$type"
+        },
+        quantity: { $sum: "$quantity" }
+      }
+    }
+  ]);
+
+  if (session) aggregate = aggregate.session(session);
+
+  const changes = await aggregate;
+
+  for (const row of changes) {
+    const key = String(row._id.item);
+
+    if (!result.has(key)) continue;
+
+    const totals = result.get(key);
+
+    if (row._id.type === "RECEIVE") {
+      totals.received += row.quantity;
+    } else if (row._id.type === "DISPATCH") {
+      totals.dispatched += row.quantity;
+    }
+  }
+
+  return result;
+}
+
+async function getGlobalSnapshotSummary(session = null) {
+  const items = await Item.find().select("_id").session(session).lean();
+
+  if (!items.length) {
+    return {
+      receive: 0,
+      dispatch: 0
+    };
+  }
+
+  const totals = await getSnapshotAwareTotals(
+    items.map(item => item._id),
+    session
+  );
+
+  let receive = 0;
+  let dispatch = 0;
+
+  for (const value of totals.values()) {
+    receive += value.received;
+    dispatch += value.dispatched;
+  }
+
+  return { receive, dispatch };
+}
+
+// ======================================================
+// DASHBOARD SUMMARY
+// ======================================================
 
 router.get("/summary", async (req, res) => {
   try {
-    const match = req.user.role === "admin"
+    const filter = req.user.role === "admin"
       ? {}
       : { createdBy: req.user._id };
 
     const totals = await Transaction.aggregate([
-      { $match: match },
+      { $match: filter },
       {
         $group: {
           _id: {
@@ -302,25 +397,42 @@ router.get("/summary", async (req, res) => {
         summary.pending += row.count;
       }
 
-      if (row._id.status === "approved" && row._id.type === "RECEIVE") {
+      if (
+        req.user.role !== "admin" &&
+        row._id.status === "approved" &&
+        row._id.type === "RECEIVE"
+      ) {
         summary.receive += row.quantity;
       }
 
-      if (row._id.status === "approved" && row._id.type === "DISPATCH") {
+      if (
+        req.user.role !== "admin" &&
+        row._id.status === "approved" &&
+        row._id.type === "DISPATCH"
+      ) {
         summary.dispatch += row.quantity;
       }
+    }
+
+    if (req.user.role === "admin") {
+      const stockSummary = await getGlobalSnapshotSummary();
+      summary.receive = stockSummary.receive;
+      summary.dispatch = stockSummary.dispatch;
     }
 
     return res.json(summary);
   } catch (error) {
     console.error("Dashboard summary error:", error);
+
     return res.status(500).json({
       message: "Unable to load dashboard summary."
     });
   }
 });
 
-// ---------------- RECENT TRANSACTIONS ----------------
+// ======================================================
+// RECENT TRANSACTIONS
+// ======================================================
 
 router.get("/recent", async (req, res) => {
   try {
@@ -331,7 +443,8 @@ router.get("/recent", async (req, res) => {
     const rows = await Transaction.find(filter)
       .populate("item", "code name image unit")
       .populate("createdBy", "name username")
-      .populate("reviewedBy", "name")
+      .populate("reviewedBy", "name username")
+      .populate("validatedBy", "name username")
       .sort({ createdAt: -1 })
       .limit(8)
       .lean();
@@ -339,6 +452,7 @@ router.get("/recent", async (req, res) => {
     return res.json(rows);
   } catch (error) {
     console.error("Recent transactions error:", error);
+
     return res.status(500).json({
       message: "Unable to load transactions."
     });
@@ -349,7 +463,6 @@ router.get("/recent", async (req, res) => {
 // INVOICE DRAFT APIs
 // ======================================================
 
-// Get logged-in user's drafts
 router.get("/drafts", async (req, res) => {
   try {
     const drafts = await InvoiceDraft.find({
@@ -361,13 +474,13 @@ router.get("/drafts", async (req, res) => {
     return res.json(drafts);
   } catch (error) {
     console.error("Get drafts error:", error);
+
     return res.status(500).json({
       message: "Unable to load invoice drafts."
     });
   }
 });
 
-// Create a new draft
 router.post("/drafts", async (req, res) => {
   try {
     const payload = draftPayload(req.body);
@@ -384,13 +497,13 @@ router.post("/drafts", async (req, res) => {
     });
   } catch (error) {
     console.error("Create draft error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to save draft."
     });
   }
 });
 
-// Update / auto-save an existing draft
 router.patch("/drafts/:id", async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -430,13 +543,13 @@ router.patch("/drafts/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Update draft error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to update draft."
     });
   }
 });
 
-// Delete one of the logged-in user's drafts
 router.delete("/drafts/:id", async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -461,13 +574,211 @@ router.delete("/drafts/:id", async (req, res) => {
     });
   } catch (error) {
     console.error("Delete draft error:", error);
+
     return res.status(500).json({
       message: "Unable to delete draft."
     });
   }
 });
 
-// ---------------- GET ALL TRANSACTIONS ----------------
+// ======================================================
+// STOCK SNAPSHOT APIs — ADMIN ONLY
+// ======================================================
+
+// Create a new snapshot of current stock and lifetime totals.
+router.post("/snapshots", adminOnly, async (req, res) => {
+  let session;
+
+  try {
+    session = await mongoose.startSession();
+
+    let createdSnapshot = null;
+
+    await session.withTransaction(async () => {
+      const snapshotAt = new Date();
+
+      const items = await Item.find()
+        .select("_id")
+        .session(session)
+        .lean();
+
+      const latestSnapshot = await StockSnapshot.findOne()
+        .sort({ snapshotAt: -1 })
+        .session(session);
+
+      const totals = new Map();
+
+      for (const item of items) {
+        totals.set(String(item._id), {
+          received: 0,
+          dispatched: 0
+        });
+      }
+
+      if (latestSnapshot) {
+        for (const saved of latestSnapshot.items || []) {
+          const key = String(saved.item);
+
+          if (!totals.has(key)) continue;
+
+          totals.set(key, {
+            received: Number(saved.received || 0),
+            dispatched: Number(saved.dispatched || 0)
+          });
+        }
+      }
+
+      const match = {
+        status: "approved"
+      };
+
+      if (latestSnapshot) {
+        match.$or = [
+          { createdAt: { $gt: latestSnapshot.snapshotAt } },
+          { reviewedAt: { $gt: latestSnapshot.snapshotAt } }
+        ];
+      }
+
+      const changes = await Transaction.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: {
+              item: "$item",
+              type: "$type"
+            },
+            quantity: { $sum: "$quantity" }
+          }
+        }
+      ]).session(session);
+
+      for (const row of changes) {
+        const key = String(row._id.item);
+
+        if (!totals.has(key)) continue;
+
+        const value = totals.get(key);
+
+        if (row._id.type === "RECEIVE") {
+          value.received += row.quantity;
+        } else if (row._id.type === "DISPATCH") {
+          value.dispatched += row.quantity;
+        }
+      }
+
+      const snapshotItems = items.map(item => {
+        const value = totals.get(String(item._id)) || {
+          received: 0,
+          dispatched: 0
+        };
+
+        return {
+          item: item._id,
+          received: value.received,
+          dispatched: value.dispatched,
+          stock: value.received - value.dispatched
+        };
+      });
+
+      const docs = await StockSnapshot.create(
+        [
+          {
+            snapshotAt,
+            createdBy: req.user._id,
+            note: String(req.body.note || "").trim().slice(0, 500),
+            items: snapshotItems
+          }
+        ],
+        { session }
+      );
+
+      createdSnapshot = docs[0];
+    });
+
+    return res.status(201).json({
+      message: "Stock snapshot created successfully.",
+      snapshot: createdSnapshot
+    });
+  } catch (error) {
+    console.error("Create stock snapshot error:", error);
+
+    return res.status(error.status || 500).json({
+      message: error.message || "Unable to create stock snapshot."
+    });
+  } finally {
+    if (session) await session.endSession();
+  }
+});
+
+// List snapshots.
+router.get("/snapshots", adminOnly, async (req, res) => {
+  try {
+    const snapshots = await StockSnapshot.find()
+      .populate("createdBy", "name username")
+      .sort({ snapshotAt: -1 })
+      .select("snapshotAt createdBy note items createdAt")
+      .lean();
+
+    const result = snapshots.map(snapshot => ({
+      ...snapshot,
+      itemCount: snapshot.items?.length || 0,
+      totalReceived: (snapshot.items || []).reduce(
+        (sum, item) => sum + Number(item.received || 0),
+        0
+      ),
+      totalDispatched: (snapshot.items || []).reduce(
+        (sum, item) => sum + Number(item.dispatched || 0),
+        0
+      ),
+      totalStock: (snapshot.items || []).reduce(
+        (sum, item) => sum + Number(item.stock || 0),
+        0
+      )
+    }));
+
+    return res.json(result);
+  } catch (error) {
+    console.error("Get snapshots error:", error);
+
+    return res.status(500).json({
+      message: "Unable to load stock snapshots."
+    });
+  }
+});
+
+// View one snapshot with item details.
+router.get("/snapshots/:id", adminOnly, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({
+        message: "Invalid snapshot ID."
+      });
+    }
+
+    const snapshot = await StockSnapshot.findById(req.params.id)
+      .populate("createdBy", "name username")
+      .populate("items.item", "code name unit image")
+      .lean();
+
+    if (!snapshot) {
+      return res.status(404).json({
+        message: "Snapshot not found."
+      });
+    }
+
+    return res.json(snapshot);
+  } catch (error) {
+    console.error("Get snapshot detail error:", error);
+
+    return res.status(500).json({
+      message: "Unable to load snapshot details."
+    });
+  }
+});
+
+// ======================================================
+// GET ALL TRANSACTIONS
+// ======================================================
 
 router.get("/", async (req, res) => {
   try {
@@ -478,7 +789,8 @@ router.get("/", async (req, res) => {
     const rows = await Transaction.find(filter)
       .populate("item", "code name image unit description")
       .populate("createdBy", "name username")
-      .populate("reviewedBy", "name")
+      .populate("reviewedBy", "name username")
+      .populate("validatedBy", "name username")
       .sort({ createdAt: -1 })
       .limit(1000)
       .lean();
@@ -486,13 +798,16 @@ router.get("/", async (req, res) => {
     return res.json(rows);
   } catch (error) {
     console.error("Get transactions error:", error);
+
     return res.status(500).json({
       message: "Unable to load transactions."
     });
   }
 });
 
-// ---------------- CREATE INVOICE ----------------
+// ======================================================
+// CREATE INVOICE
+// ======================================================
 
 router.post(
   "/",
@@ -541,7 +856,10 @@ router.post(
       entries = validateEntries(entries);
 
       const invoiceDate = parseInvoiceDate(req.body.invoiceDate);
-      const invoiceNumber = String(req.body.invoiceNumber || "").trim().slice(0, 80);
+      const invoiceNumber = String(req.body.invoiceNumber || "")
+        .trim()
+        .slice(0, 80);
+
       const note = String(req.body.note || "").slice(0, 1000);
 
       let imageUrl = "";
@@ -562,15 +880,15 @@ router.post(
           const item = await findExistingItem(entry, session);
 
           normalized.push({
-  item: item._id,
-  qnt: entry.qnt,
-  bags: entry.bags,
-  bagPerKg: entry.bagPerKg,
-  totalKg: entry.totalKg,
-  totalQuantity: entry.totalQuantity,
-  manualTotalQuantity: entry.manualTotalQuantity,
-  manualTotalKg: entry.manualTotalKg
-});
+            item: item._id,
+            qnt: entry.qnt,
+            bags: entry.bags,
+            bagPerKg: entry.bagPerKg,
+            totalKg: entry.totalKg,
+            totalQuantity: entry.totalQuantity,
+            manualTotalQuantity: entry.manualTotalQuantity,
+            manualTotalKg: entry.manualTotalKg
+          });
         }
 
         // Negative DISPATCH stock is intentionally allowed.
@@ -618,7 +936,6 @@ router.post(
         };
       });
 
-      // Remove the saved draft after successful invoice submission.
       if (req.body.draftId && mongoose.isValidObjectId(req.body.draftId)) {
         await InvoiceDraft.deleteOne({
           _id: req.body.draftId,
@@ -629,6 +946,7 @@ router.post(
       return res.status(201).json(responseData);
     } catch (error) {
       console.error("Create transaction error:", error);
+
       return res.status(error.status || 500).json({
         message: error.message || "Could not create invoice."
       });
@@ -638,7 +956,9 @@ router.post(
   }
 );
 
-// ---------------- APPROVE / REJECT INVOICE BATCH ----------------
+// ======================================================
+// ADMIN: APPROVE / REJECT INVOICE BATCH
+// ======================================================
 
 router.patch("/batch/:batchId/review", adminOnly, async (req, res) => {
   let session;
@@ -680,14 +1000,18 @@ router.patch("/batch/:batchId/review", adminOnly, async (req, res) => {
       }
 
       if (rows.some(row => row.type !== rows[0].type)) {
-        throw createError("Invoice contains inconsistent transaction types.", 409);
+        throw createError(
+          "Invoice contains inconsistent transaction types.",
+          409
+        );
       }
 
       await lockItems(rows.map(row => row.item), session);
 
       // Negative DISPATCH stock is intentionally allowed.
-
       const newStatus = decision === "approve" ? "approved" : "rejected";
+
+      const reviewedAt = new Date();
 
       const result = await Transaction.updateMany(
         {
@@ -698,7 +1022,7 @@ router.patch("/batch/:batchId/review", adminOnly, async (req, res) => {
           $set: {
             status: newStatus,
             reviewedBy: req.user._id,
-            reviewedAt: new Date(),
+            reviewedAt,
             rejectionReason: decision === "reject" ? reason : ""
           }
         },
@@ -716,11 +1040,13 @@ router.patch("/batch/:batchId/review", adminOnly, async (req, res) => {
     });
 
     return res.json({
-      message: `Invoice ${decision === "approve" ? "approved" : "rejected"} successfully. ${reviewedCount} entries reviewed.`,
+      message:
+        `Invoice ${decision === "approve" ? "approved" : "rejected"} successfully. ${reviewedCount} entries reviewed.`,
       reviewedCount
     });
   } catch (error) {
     console.error("Invoice review error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to review invoice."
     });
@@ -729,7 +1055,70 @@ router.patch("/batch/:batchId/review", adminOnly, async (req, res) => {
   }
 });
 
-// ---------------- LEGACY SINGLE ENTRY REVIEW ----------------
+// ======================================================
+// USER: VALIDATE OWN REVIEWED ENTRY
+// ======================================================
+
+router.patch("/:id/validate", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({
+        message: "Invalid transaction ID."
+      });
+    }
+
+    const tx = await Transaction.findById(id);
+
+    if (!tx) {
+      return res.status(404).json({
+        message: "Transaction not found."
+      });
+    }
+
+    if (String(tx.createdBy) !== String(req.user._id)) {
+      return res.status(403).json({
+        message: "You can validate only your own entries."
+      });
+    }
+
+    if (tx.status === "pending") {
+      return res.status(409).json({
+        message: "You can validate this entry after admin review."
+      });
+    }
+
+    if (tx.isValidated) {
+      return res.status(409).json({
+        message: "This entry has already been validated."
+      });
+    }
+
+    tx.isValidated = true;
+    tx.validatedBy = req.user._id;
+    tx.validatedAt = new Date();
+
+    await tx.save();
+
+    await tx.populate("validatedBy", "name username");
+
+    return res.json({
+      message: "Entry validated successfully.",
+      transaction: tx
+    });
+  } catch (error) {
+    console.error("Validate transaction error:", error);
+
+    return res.status(500).json({
+      message: "Unable to validate entry."
+    });
+  }
+});
+
+// ======================================================
+// ADMIN: LEGACY SINGLE ENTRY REVIEW
+// ======================================================
 
 router.patch("/:id/review", adminOnly, async (req, res) => {
   let session;
@@ -757,7 +1146,9 @@ router.patch("/:id/review", adminOnly, async (req, res) => {
     await session.withTransaction(async () => {
       const tx = await Transaction.findById(req.params.id).session(session);
 
-      if (!tx) throw createError("Transaction not found.", 404);
+      if (!tx) {
+        throw createError("Transaction not found.", 404);
+      }
 
       if (tx.batchId) {
         throw createError(
@@ -778,6 +1169,7 @@ router.patch("/:id/review", adminOnly, async (req, res) => {
       tx.reviewedAt = new Date();
 
       await tx.save({ session });
+
       responseTransaction = tx;
     });
 
@@ -787,6 +1179,7 @@ router.patch("/:id/review", adminOnly, async (req, res) => {
     });
   } catch (error) {
     console.error("Transaction review error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to review transaction."
     });
@@ -795,7 +1188,11 @@ router.patch("/:id/review", adminOnly, async (req, res) => {
   }
 });
 
-// ---------------- ADMIN: DELETE REVIEWED SINGLE ENTRY ----------------
+// ======================================================
+// ADMIN: DELETE ONE ENTRY
+// Can delete pending, approved or rejected entries.
+// Can also delete an entry belonging to an invoice batch.
+// ======================================================
 
 router.delete("/:id", adminOnly, async (req, res) => {
   let session;
@@ -811,47 +1208,40 @@ router.delete("/:id", adminOnly, async (req, res) => {
 
     session = await mongoose.startSession();
 
+    let deletedTransaction = null;
+
     await session.withTransaction(async () => {
       const tx = await Transaction.findById(id).session(session);
 
-      if (!tx) throw createError("Entry not found.", 404);
-
-      if (tx.status === "pending") {
-        throw createError("Pending entries cannot be deleted. Review them first.", 409);
-      }
-
-      if (tx.batchId) {
-        throw createError(
-          "This entry belongs to an invoice. Delete the complete invoice instead.",
-          409
-        );
+      if (!tx) {
+        throw createError("Entry not found.", 404);
       }
 
       await lockItems([tx.item], session);
 
-      if (tx.status === "approved") {
-        const available = await getAvailableStock(tx.item, session);
+      deletedTransaction = {
+        id: String(tx._id),
+        status: tx.status,
+        batchId: tx.batchId || "",
+        quantity: tx.quantity
+      };
 
-        const resultingStock = tx.type === "RECEIVE"
-          ? available - tx.quantity
-          : available + tx.quantity;
-
-        if (resultingStock < 0) {
-          throw createError(
-            `Cannot delete this entry. It would make stock negative. Current stock: ${available}.`,
-            409
-          );
-        }
-      }
-
-      await Transaction.deleteOne({ _id: tx._id }, { session });
+      // Snapshot baseline is preserved.
+      // Approved transactions after the snapshot are removed from
+      // the live delta automatically when this entry is deleted.
+      await Transaction.deleteOne(
+        { _id: tx._id },
+        { session }
+      );
     });
 
     return res.json({
-      message: "Entry deleted successfully."
+      message: "Entry deleted successfully.",
+      deleted: deletedTransaction
     });
   } catch (error) {
     console.error("Delete transaction error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to delete entry."
     });
@@ -860,7 +1250,10 @@ router.delete("/:id", adminOnly, async (req, res) => {
   }
 });
 
-// ---------------- ADMIN: DELETE REVIEWED INVOICE ----------------
+// ======================================================
+// ADMIN: DELETE COMPLETE INVOICE
+// Can delete pending, approved or rejected invoice.
+// ======================================================
 
 router.delete("/batch/:batchId", adminOnly, async (req, res) => {
   let session;
@@ -881,51 +1274,17 @@ router.delete("/batch/:batchId", adminOnly, async (req, res) => {
     await session.withTransaction(async () => {
       const rows = await Transaction.find({ batchId }).session(session);
 
-      if (!rows.length) throw createError("Invoice not found.", 404);
-
-      if (rows.some(row => row.status === "pending")) {
-        throw createError("This invoice is pending. Review it before deletion.", 409);
+      if (!rows.length) {
+        throw createError("Invoice not found.", 404);
       }
 
       await lockItems(rows.map(row => row.item), session);
 
-      const approvedByItem = new Map();
+      const result = await Transaction.deleteMany(
+        { batchId },
+        { session }
+      );
 
-      for (const row of rows) {
-        if (row.status !== "approved") continue;
-
-        const key = String(row.item);
-
-        if (!approvedByItem.has(key)) {
-          approvedByItem.set(key, {
-            receive: 0,
-            dispatch: 0
-          });
-        }
-
-        const totals = approvedByItem.get(key);
-
-        if (row.type === "RECEIVE") totals.receive += row.quantity;
-        if (row.type === "DISPATCH") totals.dispatch += row.quantity;
-      }
-
-      for (const [itemId, removed] of approvedByItem) {
-        const currentStock = await getAvailableStock(itemId, session);
-
-        const resultingStock =
-          currentStock - removed.receive + removed.dispatch;
-
-        if (resultingStock < 0) {
-          const item = await Item.findById(itemId).session(session);
-
-          throw createError(
-            `Cannot delete invoice. Stock would become negative for ${item?.code || itemId}. Current: ${currentStock}, after deletion: ${resultingStock}.`,
-            409
-          );
-        }
-      }
-
-      const result = await Transaction.deleteMany({ batchId }, { session });
       deletedCount = result.deletedCount;
     });
 
@@ -935,6 +1294,7 @@ router.delete("/batch/:batchId", adminOnly, async (req, res) => {
     });
   } catch (error) {
     console.error("Delete invoice error:", error);
+
     return res.status(error.status || 500).json({
       message: error.message || "Unable to delete invoice."
     });

@@ -163,29 +163,31 @@ function navigate(page) {
   });
 
   const titles = {
-    dashboard: "Dashboard",
-    stock: "Stock & Items",
-    transactions: "Transactions",
-    chat: "Team Chat",
-    approvals: "Approvals",
-    users: "User Management",
-    dashboardDetail: "Transaction Details",
-    lowStock: "Low Stock Items"
-  };
+  dashboard: "Dashboard",
+  stock: "Stock & Items",
+  transactions: "Transactions",
+  chat: "Team Chat",
+  approvals: "Approvals",
+  users: "User Management",
+  snapshots: "Stock Snapshots",
+  dashboardDetail: "Transaction Details",
+  lowStock: "Low Stock Items"
+};
 
   $("#pageTitle").textContent = titles[page] || "Dashboard";
   $("#pageName").textContent = page.toUpperCase();
 
   const pages = {
-    dashboard,
-    stock: stockPage,
-    transactions: transactionsPage,
-    chat: chatPage,
-    approvals: approvalsPage,
-    users: usersPage,
-    dashboardDetail: dashboardDetailPage,
-    lowStock: lowStockPage
-  };
+  dashboard,
+  stock: stockPage,
+  transactions: transactionsPage,
+  chat: chatPage,
+  approvals: approvalsPage,
+  users: usersPage,
+  snapshots: snapshotsPage,
+  dashboardDetail: dashboardDetailPage,
+  lowStock: lowStockPage
+};
 
   (pages[page] || dashboard)().catch(error => {
     console.error(error);
@@ -425,12 +427,16 @@ async function dashboardDetailPage() {
 
 // ---------------- TRANSACTION TABLE ----------------
 
+// ---------------- TRANSACTION TABLE ----------------
+
 function txTable(rows, adminActions = false, allowDelete = false) {
   rows = sortNewest(rows || []);
 
   if (!rows.length) {
     return `<div class="empty">No transactions found.</div>`;
   }
+
+  const isAdmin = me?.role === "admin";
 
   return `
     <div class="panel table-wrap">
@@ -445,84 +451,117 @@ function txTable(rows, adminActions = false, allowDelete = false) {
             <th>Quantity</th>
             <th>User</th>
             <th>Status</th>
-            ${adminActions || allowDelete ? "<th>Action</th>" : ""}
+            <th>Validation</th>
+            ${(isAdmin || allowDelete) ? "<th>Action</th>" : ""}
           </tr>
         </thead>
 
         <tbody>
-          ${rows.map(t => `
-            <tr>
-              <td>${fmtDate(t.createdAt)}</td>
+          ${rows.map(t => {
+            const transactionUserId =
+  t.createdBy?._id || t.createdBy || "";
 
-              <td>${esc(t.invoiceNumber || "—")}</td>
+const myUserId = me?._id || me?.id || "";
 
-              <td>${esc(t.item?.code || t.code || "—")}</td>
+const canValidate =
+  t.status !== "pending" &&
+  !t.isValidated &&
+  String(transactionUserId) === String(myUserId);
 
-              <td>${esc(t.item?.name || t.name || "—")}</td>
+            return `
+              <tr>
+                <td>${fmtDate(t.createdAt)}</td>
 
-              <td class="${t.type === "RECEIVE" ? "green" : "red"}">
-                ${esc(t.type)}
-              </td>
+                <td>${esc(t.invoiceNumber || "—")}</td>
 
-              <td class="${t.type === "RECEIVE" ? "green" : "red"}">
-                ${t.type === "RECEIVE" ? "+" : "-"}
-                ${number(t.totalQuantity ?? t.quantity)}
-                ${esc(t.item?.unit || t.unit || "")}
-              </td>
+                <td>${esc(t.item?.code || t.code || "—")}</td>
 
-              <td>${esc(t.createdBy?.name || "")}</td>
+                <td>${esc(t.item?.name || t.name || "—")}</td>
 
-              <td>
-                <span class="badge ${esc(t.status)}">
-                  ${esc(t.status)}
-                </span>
-              </td>
+                <td class="${t.type === "RECEIVE" ? "green" : "red"}">
+                  ${esc(t.type)}
+                </td>
 
-              ${adminActions || allowDelete ? `
+                <td class="${t.type === "RECEIVE" ? "green" : "red"}">
+                  ${t.type === "RECEIVE" ? "+" : "-"}
+                  ${number(t.totalQuantity ?? t.quantity)}
+                  ${esc(t.item?.unit || t.unit || "")}
+                </td>
+
+                <td>${esc(t.createdBy?.name || "")}</td>
+
+                <td>
+                  <span class="badge ${esc(t.status)}">
+                    ${esc(t.status)}
+                  </span>
+                </td>
+
                 <td>
                   ${
-                    adminActions && t.status === "pending"
+                    t.isValidated
                       ? `
-                        <button
-                          type="button"
-                          class="action good"
-                          onclick="reviewTx('${t.batchId || t._id}','approve','${t.batchId ? "batch" : "single"}')">
-                          Approve
-                        </button>
-
-                        <button
-                          type="button"
-                          class="action bad"
-                          onclick="reviewTx('${t.batchId || t._id}','reject','${t.batchId ? "batch" : "single"}')">
-                          Reject
-                        </button>
+                        <span class="badge approved">Validated</span>
+                        <small>
+                          ${esc(t.validatedBy?.name || "User")}
+                        </small>
+                        <small>${fmtDate(t.validatedAt)}</small>
                       `
-                      : ""
-                  }
-
-                  ${
-                    allowDelete && t.status === "rejected"
-                      ? `
-                        <button
-                          type="button"
-                          class="action bad"
-                          onclick="deleteTransaction('${t._id}', '${t.batchId || ""}')">
-                          Delete Entry
-                        </button>
-                      `
-                      : ""
-                  }
-
-                  ${
-                    !allowDelete &&
-                    !(adminActions && t.status === "pending")
-                      ? "—"
-                      : ""
+                      : `<span class="badge pending">Not Validated</span>`
                   }
                 </td>
-              ` : ""}
-            </tr>
-          `).join("")}
+
+                ${(isAdmin || allowDelete) ? `
+                  <td>
+                    ${
+                      canValidate
+                        ? `
+                          <button
+                            type="button"
+                            class="action good"
+                            onclick="validateTransaction('${t._id}')">
+                            Validate
+                          </button>
+                        `
+                        : ""
+                    }
+
+                    ${
+                      isAdmin && adminActions && t.status === "pending"
+                        ? `
+                          <button
+                            type="button"
+                            class="action good"
+                            onclick="reviewTx('${t.batchId || t._id}','approve','${t.batchId ? "batch" : "single"}')">
+                            Approve
+                          </button>
+
+                          <button
+                            type="button"
+                            class="action bad"
+                            onclick="reviewTx('${t.batchId || t._id}','reject','${t.batchId ? "batch" : "single"}')">
+                            Reject
+                          </button>
+                        `
+                        : ""
+                    }
+
+                    ${
+                      isAdmin
+                        ? `
+                          <button
+                            type="button"
+                            class="action bad"
+                            onclick="deleteTransaction('${t._id}')">
+                            Delete Entry
+                          </button>
+                        `
+                        : ""
+                    }
+                  </td>
+                ` : ""}
+              </tr>
+            `;
+          }).join("")}
         </tbody>
       </table>
     </div>
@@ -607,14 +646,14 @@ const exportColumns = [
   { key: "name", label: "NAME", width: 28 },
 
   // RECEIVE TOTALS
-  { key: "receiveQnt", label: "RECEIVE BAGS", width: 15 },
-  { key: "receiveBags", label: "RECEIVE QNT", width: 15 },
+  { key: "receiveQnt", label: "RECEIVE QNT", width: 15 },
+  { key: "receiveBags", label: "RECEIVE BAGS", width: 15 },
   { key: "receiveKg", label: "RECEIVE TOTAL KG", width: 18 },
   { key: "receiveTotalQnt", label: "RECEIVE TOTAL QNT", width: 20 },
 
   // DISPATCH TOTALS
-  { key: "dispatchQnt", label: "DISPATCH BAGS", width: 16 },
-  { key: "dispatchBags", label: "DISPATCH QNT", width: 16 },
+  { key: "dispatchQnt", label: "DISPATCH QNT", width: 16 },
+  { key: "dispatchBags", label: "DISPATCH BAGS", width: 16 },
   { key: "dispatchKg", label: "DISPATCH TOTAL KG", width: 19 },
   { key: "dispatchTotalQnt", label: "DISPATCH TOTAL QNT", width: 21 },
 
@@ -961,6 +1000,31 @@ console.log("TRANSACTIONS TYPE:", Array.isArray(transactionsResponse));
       );
     });
 
+        // Snapshot-aware total quantities from Item API.
+    // These values include the saved snapshot baseline.
+    items.forEach(item => {
+      const itemId = String(item._id);
+
+      if (!totalsMap[itemId]) {
+        totalsMap[itemId] = {
+          receiveQnt: 0,
+          receiveBags: 0,
+          receiveKg: 0,
+          receiveTotalQnt: 0,
+          dispatchQnt: 0,
+          dispatchBags: 0,
+          dispatchKg: 0,
+          dispatchTotalQnt: 0
+        };
+      }
+
+      totalsMap[itemId].receiveTotalQnt =
+        number(item.received);
+
+      totalsMap[itemId].dispatchTotalQnt =
+        number(item.dispatched);
+    });
+    
     const columnMap = Object.fromEntries(
       exportColumns.map(col => [col.key, col])
     );
@@ -1236,8 +1300,9 @@ function addInvoiceItemRow(data = {}) {
     <div class="invoice-field">
       <label>NAME</label>
       <input class="invoice-name"
-        value="${esc(data.name || selectedItem?.name || "")}"
-        placeholder="NAME">
+      list="itemNameOptions"
+      value="${esc(data.name || selectedItem?.name || "")}"
+      placeholder="SEARCH ITEM NAME">
     </div>
 
     <div class="invoice-field">
@@ -1337,22 +1402,14 @@ function addInvoiceItemRow(data = {}) {
   });
 
   // Item code selection
-  codeInput.addEventListener("change", () => {
-    const code = codeInput.value.trim().toLowerCase();
+   // Item CODE and NAME selection with autofill
 
-    const item = stockItemsCache.find(i =>
-      String(i.code || "").toLowerCase() === code
-    );
-
-    if (!item) {
-      itemIdInput.value = "";
-      nameInput.value = "";
-      preview.textContent = "No Image";
-      scheduleDraftSave();
-      return;
-    }
+// source skip: avoid-function-declarations-in-blocks
+  function selectInvoiceItem(item) {
+    if (!item) return;
 
     itemIdInput.value = item._id;
+    codeInput.value = item.code || "";
     nameInput.value = item.name || "";
 
     preview.innerHTML = item.image
@@ -1360,6 +1417,42 @@ function addInvoiceItemRow(data = {}) {
       : "No Image";
 
     scheduleDraftSave();
+  }
+
+  // Search by CODE
+  codeInput.addEventListener("change", () => {
+    const search = codeInput.value.trim().toLowerCase();
+
+    const item = stockItemsCache.find(i =>
+      String(i.code || "").trim().toLowerCase() === search
+    );
+
+    if (item) {
+      selectInvoiceItem(item);
+    } else {
+      itemIdInput.value = "";
+      nameInput.value = "";
+      preview.textContent = "No Image";
+      scheduleDraftSave();
+    }
+  });
+
+  // Search by NAME
+  nameInput.addEventListener("change", () => {
+    const search = nameInput.value.trim().toLowerCase();
+
+    const item = stockItemsCache.find(i =>
+      String(i.name || "").trim().toLowerCase() === search
+    );
+
+    if (item) {
+      selectInvoiceItem(item);
+    } else {
+      itemIdInput.value = "";
+      codeInput.value = "";
+      preview.textContent = "No Image";
+      scheduleDraftSave();
+    }
   });
 
   // Calculations and autosave
@@ -1823,6 +1916,14 @@ async function transactionsPage() {
           ${items.map(i => `
             <option value="${esc(i.code)}">
               ${esc(i.name)}
+            </option>
+          `).join("")}
+        </datalist>
+
+        <datalist id="itemNameOptions">
+          ${items.map(i => `
+            <option value="${esc(i.name)}">
+              ${esc(i.code)}
             </option>
           `).join("")}
         </datalist>
@@ -2333,6 +2434,19 @@ function renderInvoiceGroups(rows) {
               User: ${esc(group.createdBy || "—")}
             </p>
 
+            ${
+  me?.role === "admin" && group.batchId
+    ? `
+      <button
+        type="button"
+        class="action bad"
+        onclick="deleteTransaction('', '${group.batchId}')">
+        Delete Full Invoice
+      </button>
+    `
+    : ""
+}
+
             ${txTable(group.rows, false, true)}
 
           </div>
@@ -2577,21 +2691,50 @@ async function reviewTx(id, action, mode = "single") {
   }
 }
 
-// ---------------- DELETE TRANSACTION ----------------
+// ---------------- VALIDATE TRANSACTION ----------------
 
+async function validateTransaction(id) {
+  if (!confirm("Are you sure you want to validate this entry?")) {
+    return;
+  }
+
+  try {
+    await api(`/transactions/${encodeURIComponent(id)}/validate`, {
+      method: "PATCH"
+    });
+
+    toast("Entry validated successfully.");
+
+    if (currentPage === "transactions") {
+      await transactionsPage();
+    } else if (currentPage === "dashboardDetail") {
+      await dashboardDetailPage();
+    } else {
+      await approvalsPage();
+    }
+
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+// ---------------- DELETE TRANSACTION ----------------
 
 // ---------------- DELETE TRANSACTION ----------------
 
 async function deleteTransaction(id, batchId = "") {
+  if (me?.role !== "admin") {
+    toast("Only admin can delete transactions.");
+    return;
+  }
+
   const isInvoice = Boolean(batchId);
 
   const message = isInvoice
-    ? "This entry belongs to an invoice. Delete the COMPLETE invoice and all its entries?"
-    : "Delete this transaction?";
+    ? "Delete the COMPLETE invoice and all its entries?"
+    : "Delete this individual transaction entry?";
 
-  if (!confirm(message)) {
-    return;
-  }
+  if (!confirm(message)) return;
 
   try {
     const endpoint = isInvoice
@@ -2604,14 +2747,16 @@ async function deleteTransaction(id, batchId = "") {
 
     toast(
       isInvoice
-        ? "Invoice and all its entries deleted successfully."
-        : "Transaction deleted successfully."
+        ? "Complete invoice deleted successfully."
+        : "Entry deleted successfully."
     );
 
     if (currentPage === "transactions") {
       await transactionsPage();
     } else if (currentPage === "approvals") {
       await approvalsPage();
+    } else if (currentPage === "dashboardDetail") {
+      await dashboardDetailPage();
     } else {
       await dashboard();
     }
@@ -2621,6 +2766,214 @@ async function deleteTransaction(id, batchId = "") {
   }
 }
 
+// ---------------- STOCK SNAPSHOTS ----------------
+
+async function snapshotsPage() {
+  if (me?.role !== "admin") {
+    $("#content").innerHTML = `
+      <div class="empty">Only admin can access Stock Snapshots.</div>
+    `;
+    return;
+  }
+
+  $("#content").innerHTML = `
+    <div class="section-head">
+      <h2>Stock Snapshots</h2>
+
+      <button class="action" onclick="snapshotsPage()">
+        Refresh
+      </button>
+    </div>
+
+    <div class="panel">
+      <h3>Create New Snapshot</h3>
+
+      <form id="snapshotForm">
+        <label>Snapshot Note (Optional)</label>
+
+        <input
+          id="snapshotNote"
+          name="note"
+          maxlength="500"
+          placeholder="Example: November closing stock">
+
+        <button type="submit" class="action good">
+          Create Stock Snapshot
+        </button>
+      </form>
+    </div>
+
+    <div class="section-head">
+      <h2>Previous Snapshots</h2>
+    </div>
+
+    <div id="snapshotList">
+      Loading snapshots...
+    </div>
+  `;
+
+  $("#snapshotForm").onsubmit = createStockSnapshot;
+
+  await loadStockSnapshots();
+}
+
+async function createStockSnapshot(e) {
+  e.preventDefault();
+
+  if (me?.role !== "admin") {
+    toast("Only admin can create snapshots.");
+    return;
+  }
+
+  const button = e.target.querySelector('button[type="submit"]');
+
+  try {
+    button.disabled = true;
+    button.textContent = "Creating...";
+
+    const note = $("#snapshotNote").value.trim();
+
+    await api("/transactions/snapshots", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ note })
+    });
+
+    toast("Stock snapshot created successfully.");
+
+    await loadStockSnapshots();
+
+    $("#snapshotNote").value = "";
+
+  } catch (error) {
+    toast(error.message);
+
+  } finally {
+    button.disabled = false;
+    button.textContent = "Create Stock Snapshot";
+  }
+}
+
+async function loadStockSnapshots() {
+  const area = $("#snapshotList");
+
+  if (!area) return;
+
+  try {
+    const response = await api("/transactions/snapshots");
+
+    const snapshots = Array.isArray(response)
+      ? response
+      : response.snapshots || [];
+
+    if (!snapshots.length) {
+      area.innerHTML = `
+        <div class="empty">No stock snapshots created yet.</div>
+      `;
+      return;
+    }
+
+    area.innerHTML = `
+      <div class="panel table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Snapshot Date</th>
+              <th>Note</th>
+              <th>Total Items</th>
+              <th>Created By</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+
+          <tbody>
+            ${snapshots.map(s => `
+              <tr>
+                <td>${fmtDate(s.snapshotAt)}</td>
+                <td>${esc(s.note || "—")}</td>
+                <td>${number(s.itemCount ?? s.items?.length)}</td>
+                <td>${esc(s.createdBy?.name || "—")}</td>
+                <td>
+                  <button
+                    class="action"
+                    onclick="viewStockSnapshot('${s._id}')">
+                    View Details
+                  </button>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+  } catch (error) {
+    area.innerHTML = `
+      <div class="empty">${esc(error.message)}</div>
+    `;
+  }
+}
+
+async function viewStockSnapshot(id) {
+  try {
+    const response = await api(
+      `/transactions/snapshots/${encodeURIComponent(id)}`
+    );
+
+    const snapshot = response.snapshot || response;
+
+    const items = snapshot.items || [];
+
+    $("#content").innerHTML = `
+      <div class="section-head">
+        <div>
+          <h2>Snapshot Details</h2>
+          <small>${fmtDate(snapshot.snapshotAt)}</small>
+          <p>${esc(snapshot.note || "No note")}</p>
+        </div>
+
+        <button class="action" onclick="snapshotsPage()">
+          Back to Snapshots
+        </button>
+      </div>
+
+      <div class="panel table-wrap">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Item Code</th>
+              <th>Item Name</th>
+              <th>Received</th>
+              <th>Dispatched</th>
+              <th>Snapshot Stock</th>
+            </tr>
+          </thead>
+
+          <tbody>
+            ${items.map(entry => {
+              const item = entry.item || {};
+
+              return `
+                <tr>
+                  <td>${esc(item.code || "—")}</td>
+                  <td>${esc(item.name || "—")}</td>
+                  <td class="green">+${number(entry.received)}</td>
+                  <td class="red">-${number(entry.dispatched)}</td>
+                  <td><b>${number(entry.stock)}</b></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+  } catch (error) {
+    toast(error.message);
+  }
+}
 
 // ---------------- USER MANAGEMENT ----------------
 

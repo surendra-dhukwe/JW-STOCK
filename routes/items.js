@@ -4,14 +4,163 @@ const mongoose = require("mongoose");
 
 const Item = require("../models/Item");
 const Transaction = require("../models/Transaction");
+const StockSnapshot = require("../models/StockSnapshot");
 const Message = require("../models/Message");
+
 const { auth, adminOnly } = require("../middleware/auth");
 const upload = require("../middleware/upload");
 const cloudinary = require("../config/cloudinary");
 
 router.use(auth);
 
-// ---------------- IMAGE UPLOAD ----------------
+// ======================================================
+// COMMON HELPERS
+// ======================================================
+
+function createError(message, status = 400) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+// ======================================================
+// SNAPSHOT-AWARE STOCK CALCULATION
+// ======================================================
+
+async function getSnapshotAwareTotals(itemIds) {
+  if (!itemIds || !itemIds.length) {
+    return {
+      totals: new Map(),
+      snapshotAt: null
+    };
+  }
+
+  const latestSnapshot = await StockSnapshot.findOne({})
+    .sort({ snapshotAt: -1 })
+    .lean();
+
+  const totals = new Map();
+
+  // Initialize every requested item.
+  for (const itemId of itemIds) {
+    totals.set(String(itemId), {
+      receive: 0,
+      dispatch: 0
+    });
+  }
+
+  // No snapshot: calculate from all approved transactions.
+  if (!latestSnapshot) {
+    const allTotals = await Transaction.aggregate([
+      {
+        $match: {
+          status: "approved",
+          item: { $in: itemIds }
+        }
+      },
+      {
+        $group: {
+          _id: {
+            item: "$item",
+            type: "$type"
+          },
+          quantity: {
+            $sum: "$quantity"
+          }
+        }
+      }
+    ]);
+
+    for (const row of allTotals) {
+      const id = String(row._id.item);
+      const current = totals.get(id);
+
+      if (!current) continue;
+
+      if (row._id.type === "RECEIVE") {
+        current.receive += row.quantity;
+      }
+
+      if (row._id.type === "DISPATCH") {
+        current.dispatch += row.quantity;
+      }
+    }
+
+    return {
+      totals,
+      snapshotAt: null
+    };
+  }
+
+  // Restore the saved snapshot baseline.
+  for (const snapshotItem of latestSnapshot.items || []) {
+    const id = String(snapshotItem.item);
+    const current = totals.get(id);
+
+    if (!current) continue;
+
+    current.receive = Number(snapshotItem.received || 0);
+    current.dispatch = Number(snapshotItem.dispatched || 0);
+  }
+
+  // Only approved transactions created or reviewed after
+  // the snapshot are added to the saved baseline.
+  const postSnapshotTotals = await Transaction.aggregate([
+    {
+      $match: {
+        status: "approved",
+        item: { $in: itemIds },
+        $or: [
+          {
+            createdAt: {
+              $gt: latestSnapshot.snapshotAt
+            }
+          },
+          {
+            reviewedAt: {
+              $gt: latestSnapshot.snapshotAt
+            }
+          }
+        ]
+      }
+    },
+    {
+      $group: {
+        _id: {
+          item: "$item",
+          type: "$type"
+        },
+        quantity: {
+          $sum: "$quantity"
+        }
+      }
+    }
+  ]);
+
+  for (const row of postSnapshotTotals) {
+    const id = String(row._id.item);
+    const current = totals.get(id);
+
+    if (!current) continue;
+
+    if (row._id.type === "RECEIVE") {
+      current.receive += row.quantity;
+    }
+
+    if (row._id.type === "DISPATCH") {
+      current.dispatch += row.quantity;
+    }
+  }
+
+  return {
+    totals,
+    snapshotAt: latestSnapshot.snapshotAt
+  };
+}
+
+// ======================================================
+// IMAGE UPLOAD
+// ======================================================
 
 function uploadToCloudinary(buffer) {
   return new Promise((resolve, reject) => {
@@ -37,13 +186,14 @@ function handleImageUpload(req, res, next) {
         message: error.message || "Image upload failed."
       });
     }
+
     next();
   });
 }
 
-// ---------------- GET ALL ITEMS ----------------
-
-// ---------------- GET ALL ITEMS (OPTIMIZED) ----------------
+// ======================================================
+// GET ALL ITEMS - SNAPSHOT AWARE
+// ======================================================
 
 router.get("/", async (req, res) => {
   try {
@@ -59,58 +209,27 @@ router.get("/", async (req, res) => {
 
     const itemIds = items.map(item => item._id);
 
-    const totals = await Transaction.aggregate([
-      {
-        $match: {
-          status: "approved",
-          item: { $in: itemIds }
-        }
-      },
-      {
-        $group: {
-          _id: {
-            item: "$item",
-            type: "$type"
-          },
-          qty: { $sum: "$quantity" }
-        }
-      }
-    ]);
-
-    const map = new Map();
-
-    for (const row of totals) {
-      const id = String(row._id.item);
-
-      if (!map.has(id)) {
-        map.set(id, {
-          receive: 0,
-          dispatch: 0
-        });
-      }
-
-      const stock = map.get(id);
-
-      if (row._id.type === "RECEIVE") {
-        stock.receive = row.qty;
-      }
-
-      if (row._id.type === "DISPATCH") {
-        stock.dispatch = row.qty;
-      }
-    }
+    const {
+      totals,
+      snapshotAt
+    } = await getSnapshotAwareTotals(itemIds);
 
     const result = items.map(item => {
-      const stock = map.get(String(item._id)) || {
+      const stock = totals.get(String(item._id)) || {
         receive: 0,
         dispatch: 0
       };
 
       return {
         ...item,
-        stock: stock.receive - stock.dispatch,
+
         received: stock.receive,
-        dispatched: stock.dispatch
+
+        dispatched: stock.dispatch,
+
+        stock: stock.receive - stock.dispatch,
+
+        snapshotAt
       };
     });
 
@@ -125,9 +244,10 @@ router.get("/", async (req, res) => {
   }
 });
 
-// ---------------- ITEM HISTORY ----------------
+// ======================================================
+// ITEM HISTORY
+// ======================================================
 
-// Get item movement history with filters and pagination
 router.get("/:id/history", async (req, res) => {
   try {
     const { id } = req.params;
@@ -140,6 +260,7 @@ router.get("/:id/history", async (req, res) => {
 
     const item = await Item.findById(id)
       .populate("createdBy", "name")
+      .populate("updatedBy", "name username")
       .lean();
 
     if (!item) {
@@ -148,14 +269,23 @@ router.get("/:id/history", async (req, res) => {
       });
     }
 
-    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(
-      100,
-      Math.max(1, Number.parseInt(req.query.limit, 10) || 25)
+    const page = Math.max(
+      1,
+      Number.parseInt(req.query.page, 10) || 1
     );
 
+    const limit = Math.min(
+      100,
+      Math.max(
+        1,
+        Number.parseInt(req.query.limit, 10) || 25
+      )
+    );
+
+    const itemObjectId = new mongoose.Types.ObjectId(id);
+
     const filter = {
-      item: new mongoose.Types.ObjectId(id)
+      item: itemObjectId
     };
 
     const type = String(req.query.type || "").toUpperCase();
@@ -198,10 +328,15 @@ router.get("/:id/history", async (req, res) => {
       }
     }
 
-    const [entries, total, summary] = await Promise.all([
+    const [
+      entries,
+      total,
+      stockData
+    ] = await Promise.all([
       Transaction.find(filter)
         .populate("createdBy", "name username")
         .populate("reviewedBy", "name username")
+        .populate("validatedBy", "name username")
         .sort({ createdAt: -1 })
         .skip((page - 1) * limit)
         .limit(limit)
@@ -209,37 +344,29 @@ router.get("/:id/history", async (req, res) => {
 
       Transaction.countDocuments(filter),
 
-      Transaction.aggregate([
-        {
-          $match: {
-            item: new mongoose.Types.ObjectId(id),
-            status: "approved"
-          }
-        },
-        {
-          $group: {
-            _id: "$type",
-            quantity: { $sum: "$quantity" },
-            entries: { $sum: 1 }
-          }
-        }
-      ])
+      getSnapshotAwareTotals([itemObjectId])
     ]);
 
-    const received =
-      summary.find(row => row._id === "RECEIVE")?.quantity || 0;
+    const stock = stockData.totals.get(String(id)) || {
+      receive: 0,
+      dispatch: 0
+    };
 
-    const dispatched =
-      summary.find(row => row._id === "DISPATCH")?.quantity || 0;
+    const received = stock.receive;
+    const dispatched = stock.dispatch;
 
-    res.json({
+    return res.json({
       item,
+
       summary: {
         received,
         dispatched,
-        currentStock: received - dispatched
+        currentStock: received - dispatched,
+        snapshotAt: stockData.snapshotAt
       },
+
       entries,
+
       pagination: {
         page,
         limit,
@@ -247,19 +374,26 @@ router.get("/:id/history", async (req, res) => {
         totalPages: Math.ceil(total / limit)
       }
     });
+
   } catch (error) {
     console.error("Item history error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       message: "Unable to load item history."
     });
   }
 });
 
-// Get complete details of one history entry
+// ======================================================
+// HISTORY ENTRY DETAILS
+// ======================================================
+
 router.get("/:id/history/:transactionId", async (req, res) => {
   try {
-    const { id, transactionId } = req.params;
+    const {
+      id,
+      transactionId
+    } = req.params;
 
     if (
       !mongoose.isValidObjectId(id) ||
@@ -270,7 +404,8 @@ router.get("/:id/history/:transactionId", async (req, res) => {
       });
     }
 
-    const item = await Item.findById(id).select("code name unit image");
+    const item = await Item.findById(id)
+      .select("code name unit image");
 
     if (!item) {
       return res.status(404).json({
@@ -284,6 +419,7 @@ router.get("/:id/history/:transactionId", async (req, res) => {
     })
       .populate("createdBy", "name username")
       .populate("reviewedBy", "name username")
+      .populate("validatedBy", "name username")
       .populate("item", "code name unit image")
       .lean();
 
@@ -293,24 +429,29 @@ router.get("/:id/history/:transactionId", async (req, res) => {
       });
     }
 
-    res.json({
+    return res.json({
       item,
       entry
     });
+
   } catch (error) {
     console.error("History detail error:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       message: "Unable to load transaction details."
     });
   }
 });
 
-// ---------------- CREATE ITEM ----------------
+// ======================================================
+// CREATE ITEM
+// ======================================================
 
 router.post("/", handleImageUpload, async (req, res) => {
   try {
-    const unit = String(req.body.unit || "PCS").toUpperCase();
+    const unit = String(
+      req.body.unit || "PCS"
+    ).toUpperCase();
 
     if (!["PCS", "KG"].includes(unit)) {
       return res.status(400).json({
@@ -318,8 +459,13 @@ router.post("/", handleImageUpload, async (req, res) => {
       });
     }
 
-    const code = String(req.body.code || "").trim().toUpperCase();
-    const name = String(req.body.name || "").trim();
+    const code = String(
+      req.body.code || ""
+    ).trim().toUpperCase();
+
+    const name = String(
+      req.body.name || ""
+    ).trim();
 
     if (!code || !name) {
       return res.status(400).json({
@@ -348,14 +494,15 @@ router.post("/", handleImageUpload, async (req, res) => {
       createdBy: req.user._id
     });
 
-    res.status(201).json({
+    return res.status(201).json({
       message: "Item created successfully.",
       item
     });
+
   } catch (error) {
     console.error("Create item error:", error);
 
-    res.status(400).json({
+    return res.status(400).json({
       message:
         error.code === 11000
           ? "Item code already exists."
@@ -364,7 +511,9 @@ router.post("/", handleImageUpload, async (req, res) => {
   }
 });
 
-// ---------------- UPDATE ITEM ----------------
+// ======================================================
+// UPDATE ITEM
+// ======================================================
 
 router.patch("/:id", handleImageUpload, async (req, res) => {
   try {
@@ -400,39 +549,50 @@ router.patch("/:id", handleImageUpload, async (req, res) => {
     const changedFields = [];
 
     for (const field of allowedFields) {
-      if (req.body[field] !== undefined) {
-        let newValue;
-
-        if (field === "unit") {
-          newValue = String(req.body.unit).toUpperCase();
-
-          if (!["PCS", "KG"].includes(newValue)) {
-            return res.status(400).json({
-              message: "Unit must be PCS or KG."
-            });
-          }
-        } else if (field === "code") {
-          newValue = String(req.body.code).trim().toUpperCase();
-        } else if (field === "name") {
-          newValue = String(req.body.name).trim();
-        } else if (field === "minimumStock") {
-          newValue = Number(req.body.minimumStock);
-
-          if (!Number.isFinite(newValue) || newValue < 0) {
-            return res.status(400).json({
-              message: "Minimum stock must be zero or greater."
-            });
-          }
-        } else {
-          newValue = String(req.body[field]);
-        }
-
-        if (String(item[field] ?? "") !== String(newValue ?? "")) {
-          changedFields.push(field);
-        }
-
-        item[field] = newValue;
+      if (req.body[field] === undefined) {
+        continue;
       }
+
+      let newValue;
+
+      if (field === "unit") {
+        newValue = String(req.body.unit).toUpperCase();
+
+        if (!["PCS", "KG"].includes(newValue)) {
+          return res.status(400).json({
+            message: "Unit must be PCS or KG."
+          });
+        }
+
+      } else if (field === "code") {
+        newValue = String(req.body.code)
+          .trim()
+          .toUpperCase();
+
+      } else if (field === "name") {
+        newValue = String(req.body.name).trim();
+
+      } else if (field === "minimumStock") {
+        newValue = Number(req.body.minimumStock);
+
+        if (!Number.isFinite(newValue) || newValue < 0) {
+          return res.status(400).json({
+            message: "Minimum stock must be zero or greater."
+          });
+        }
+
+      } else {
+        newValue = String(req.body[field]);
+      }
+
+      if (
+        String(item[field] ?? "") !==
+        String(newValue ?? "")
+      ) {
+        changedFields.push(field);
+      }
+
+      item[field] = newValue;
     }
 
     if (!item.code || !item.name) {
@@ -443,6 +603,7 @@ router.patch("/:id", handleImageUpload, async (req, res) => {
 
     if (req.file) {
       const result = await uploadToCloudinary(req.file.buffer);
+
       item.image = result.secure_url;
       changedFields.push("image");
     }
@@ -458,7 +619,9 @@ router.patch("/:id", handleImageUpload, async (req, res) => {
 
       try {
         const editorName =
-          req.user.name || item.updatedBy?.name || "A team member";
+          req.user.name ||
+          item.updatedBy?.name ||
+          "A team member";
 
         const activityText =
           `✏️ ${editorName} updated an item: ` +
@@ -470,19 +633,24 @@ router.patch("/:id", handleImageUpload, async (req, res) => {
           sender: req.user._id,
           text: activityText
         });
+
       } catch (chatError) {
-        console.error("Item activity message error:", chatError);
+        console.error(
+          "Item activity message error:",
+          chatError
+        );
       }
     }
 
-    res.json({
+    return res.json({
       message: "Item updated successfully.",
       item
     });
+
   } catch (error) {
     console.error("Update item error:", error);
 
-    res.status(400).json({
+    return res.status(400).json({
       message:
         error.code === 11000
           ? "This item code is already used by another item."
@@ -491,37 +659,48 @@ router.patch("/:id", handleImageUpload, async (req, res) => {
   }
 });
 
-// ---------------- ADMIN ONLY: DELETE ITEM ----------------
+// ======================================================
+// ADMIN ONLY: DELETE ITEM
+// ======================================================
 
 router.delete("/:id", adminOnly, async (req, res) => {
   try {
     const { id } = req.params;
 
     if (!mongoose.isValidObjectId(id)) {
-      return res.status(400).json({ message: "Invalid item ID." });
+      return res.status(400).json({
+        message: "Invalid item ID."
+      });
     }
 
     const item = await Item.findById(id);
 
     if (!item) {
-      return res.status(404).json({ message: "Item not found." });
+      return res.status(404).json({
+        message: "Item not found."
+      });
     }
 
-    // History must be deleted first.
-    const hasHistory = await Transaction.exists({ item: id });
+    // Transaction history must be deleted before deleting the item.
+    const hasHistory = await Transaction.exists({
+      item: id
+    });
 
     if (hasHistory) {
       return res.status(409).json({
         message:
-          "This item has transaction history. Delete its reviewed entries first."
+          "This item has transaction history. Delete its transaction entries first."
       });
     }
 
-    await Item.deleteOne({ _id: id });
+    await Item.deleteOne({
+      _id: id
+    });
 
     return res.json({
       message: `Item ${item.code} deleted successfully.`
     });
+
   } catch (error) {
     console.error("Delete item error:", error);
 

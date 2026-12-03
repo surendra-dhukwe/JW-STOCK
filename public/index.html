@@ -1,81 +1,249 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>JW-ST | Stock Management</title><link rel="stylesheet" href="/style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1220">
+
+  <title>JW-ST | Stock Management</title>
+
+  <link rel="stylesheet" href="/style.css">
 </head>
+
 <body>
+
   <div id="toast" class="toast"></div>
+
+  <!-- AUTHENTICATION -->
   <main id="authView" class="auth-wrap">
     <section class="auth-card">
+
       <div class="brand-mark">JW<span>-ST</span></div>
+
       <p class="muted">Stock Management Workspace</p>
-      <div class="tabs"><button class="tab active" data-tab="login">Login</button><button class="tab" data-tab="register">New User</button></div>
+
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="login">
+          Login
+        </button>
+
+        <button type="button" class="tab" data-tab="register">
+          New User
+        </button>
+      </div>
+
+      <!-- LOGIN -->
       <form id="loginForm">
-        <label>Username</label><input name="username" required autocomplete="username">
+
+        <label>Username</label>
+
+        <input
+          name="username"
+          required
+          autocomplete="username"
+          placeholder="Enter username"
+        >
+
         <label>Password</label>
-<div class="password-box">
-  <input
-    id="loginPassword"
-    name="password"
-    type="password"
-    required
-    autocomplete="current-password"
-    placeholder="Enter your password"
-  >
-  <button
-    type="button"
-    class="password-toggle"
-    data-target="loginPassword"
-    aria-label="Show password"
-  >👁</button>
-</div>
-        <button class="primary full">Login</button>
+
+        <div class="password-box">
+          <input
+            id="loginPassword"
+            name="password"
+            type="password"
+            required
+            autocomplete="current-password"
+            placeholder="Enter your password"
+          >
+
+          <button
+            type="button"
+            class="password-toggle"
+            data-target="loginPassword"
+            aria-label="Show password"
+          >👁</button>
+        </div>
+
+        <button type="submit" class="primary full">
+          Login
+        </button>
+
       </form>
+
+      <!-- REGISTER -->
       <form id="registerForm" class="hidden">
-        <label>Your Name</label><input name="name" required maxlength="70">
-        <label>Create Username</label><input name="username" required minlength="3">
+
+        <label>Your Name</label>
+
+        <input
+          name="name"
+          required
+          maxlength="70"
+          placeholder="Enter your name"
+        >
+
+        <label>Create Username</label>
+
+        <input
+          name="username"
+          required
+          minlength="3"
+          placeholder="Create username"
+        >
+
         <label>Password (minimum 8 characters)</label>
-<div class="password-box">
-  <input
-    id="registerPassword"
-    name="password"
-    type="password"
-    required
-    minlength="8"
-    placeholder="Create your password"
-  >
-  <button
-    type="button"
-    class="password-toggle"
-    data-target="registerPassword"
-    aria-label="Show password"
-  >👁</button>
-</div>
-        <button class="primary full">Send Registration Request</button>
-        <p class="hint">Your account will become active after Admin approval.</p>
+
+        <div class="password-box">
+          <input
+            id="registerPassword"
+            name="password"
+            type="password"
+            required
+            minlength="8"
+            placeholder="Create your password"
+          >
+
+          <button
+            type="button"
+            class="password-toggle"
+            data-target="registerPassword"
+            aria-label="Show password"
+          >👁</button>
+        </div>
+
+        <button type="submit" class="primary full">
+          Send Registration Request
+        </button>
+
+        <p class="hint">
+          Your account will become active after Admin approval.
+        </p>
+
       </form>
+
     </section>
   </main>
 
+  <!-- MAIN APPLICATION -->
   <div id="appView" class="layout hidden">
+
+    <!-- SIDEBAR -->
     <aside class="sidebar">
-      <div class="brand-mark">JW<span>-ST</span></div><div id="profile" class="profile"></div>
+
+      <div class="brand-mark">JW<span>-ST</span></div>
+
+      <div id="profile" class="profile"></div>
+
       <nav>
-        <button class="nav active" data-page="dashboard">▦ Dashboard</button>
-        <button class="nav" data-page="stock">▤ Stock & Items</button>
-        <button class="nav" data-page="transactions">⇄ Transactions</button>
-        <button class="nav" data-page="chat">◉ Team Chat</button>
-        <button class="nav admin-only" data-page="approvals">✓ Approvals</button>
-        <button class="nav admin-only" data-page="users">♙ Users</button>
+
+        <button
+          type="button"
+          class="nav active"
+          data-page="dashboard"
+        >
+          ▦ Dashboard
+        </button>
+
+        <button
+          type="button"
+          class="nav"
+          data-page="stock"
+        >
+          ▤ Stock & Items
+        </button>
+
+        <button
+          type="button"
+          class="nav"
+          data-page="transactions"
+        >
+          ⇄ Transactions
+        </button>
+
+        <button
+          type="button"
+          class="nav"
+          data-page="chat"
+        >
+          ◉ Team Chat
+        </button>
+
+        <!-- ADMIN NAVIGATION -->
+        <div class="admin-only">
+
+          <p class="eyebrow">ADMINISTRATION</p>
+
+          <button
+            type="button"
+            class="nav admin-only"
+            data-page="approvals"
+          >
+            ✓ Approvals
+          </button>
+
+          <button
+            type="button"
+            class="nav admin-only"
+            data-page="snapshots"
+          >
+            ◫ Stock Snapshots
+          </button>
+
+          <button
+            type="button"
+            class="nav admin-only"
+            data-page="users"
+          >
+            ♙ User Management
+          </button>
+
+        </div>
+
       </nav>
-      <button id="logoutBtn" class="logout">Log out ↗</button>
+
+      <button
+        type="button"
+        id="logoutBtn"
+        class="logout"
+      >
+        Log out ↗
+      </button>
+
     </aside>
+
+    <!-- MAIN CONTENT -->
     <section class="main">
-      <header><div><p class="eyebrow">WORKSPACE / <span id="pageName">DASHBOARD</span></p><h1 id="pageTitle">Dashboard</h1></div><div class="status-pill">● System Online</div></header>
+
+      <header>
+
+        <div>
+          <p class="eyebrow">
+            WORKSPACE /
+            <span id="pageName">DASHBOARD</span>
+          </p>
+
+          <h1 id="pageTitle">Dashboard</h1>
+        </div>
+
+        <div class="status-pill">
+          ● System Online
+        </div>
+
+      </header>
+
+      <!-- DYNAMIC PAGE CONTENT -->
       <div id="content"></div>
+
     </section>
+
   </div>
-<script src="/xlsx.full.min.js"></script>
-<script src="/app.js"></script>
-</body></html>
+
+  <!-- EXCEL LIBRARY -->
+  <script src="/xlsx.full.min.js"></script>
+
+  <!-- APPLICATION SCRIPT -->
+  <script src="/app.js"></script>
+
+</body>
+</html>
